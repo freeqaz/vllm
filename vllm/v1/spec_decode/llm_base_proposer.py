@@ -1445,6 +1445,21 @@ class SpecDecodeBaseProposer:
         assert self._draft_lora_request is not None
         self.lora_manager.set_active_adapters({self._draft_lora_request}, mapping)
 
+    def _maybe_set_dummy_draft_loras(self, num_input_tokens: int) -> None:
+        """Activate the static drafter LoRA during a dummy/capture forward.
+
+        ``dummy_run`` pads ``num_tokens`` to ``num_input_tokens`` internally, so
+        the drafter mapping must be (re)applied at that padded size before each
+        forward -- otherwise the captured cudagraph would bake in the no-LoRA
+        path and the drafter LoRA kernels would silently not run at serve time.
+        The MVP serves one static adapter for every request, so the whole padded
+        batch carries that single id (all ``num_input_tokens`` rows active, no
+        ``-1`` trailers). No-op when drafter LoRA is disabled.
+        """
+        if self.lora_manager is None:
+            return
+        self._apply_draft_loras(num_input_tokens, None, num_input_tokens)
+
     def load_model(self, target_model: nn.Module) -> None:
         target_attn_layer_names = set(
             get_layers_from_vllm_config(
@@ -1773,6 +1788,8 @@ class SpecDecodeBaseProposer:
                 slot_mapping_dict = self._get_slot_mapping(num_input_tokens)
             else:
                 slot_mapping_dict = slot_mappings or {}
+
+            self._maybe_set_dummy_draft_loras(num_input_tokens)
 
             with set_forward_context(
                 None,
