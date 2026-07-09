@@ -819,8 +819,14 @@ class Worker(WorkerBase):
         # and removing dummy adapters); this is the last of them, so restore the
         # single static drafter adapter here so it is registered before serving
         # in every mode (capture_model is skipped under enforce_eager). No-op
-        # when drafter LoRA is disabled.
-        self.model_runner._maybe_reset_drafter_lora()
+        # when drafter LoRA is disabled. Guarded because only the V1 runner
+        # defines this hook; the V2 runner (used by non-spec-decode engines)
+        # never carries a drafter LoRA manager.
+        reset_drafter_lora = getattr(
+            self.model_runner, "_maybe_reset_drafter_lora", None
+        )
+        if reset_drafter_lora is not None:
+            reset_drafter_lora()
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
