@@ -134,6 +134,13 @@ class SpeculativeConfig:
     """The specific revision to use for the draft model code on Hugging Face
     Hub. It can be a branch name, a tag name, or a commit id. If unspecified,
     will use the default version."""
+    drafter_lora: str | None = None
+    """Path to a single LoRA adapter applied to the draft model for ALL
+    requests. Requires ``--enable-lora`` and an ``nn.Module``-based proposer
+    (eagle/eagle3/mtp/draft_model); it is invalid for the ngram/suffix/medusa/
+    mlp_speculator methods, which do not wrap a drafter ``nn.Module``. When
+    ``None`` (the default) the drafter runs unadapted and no drafter LoRA
+    manager is constructed."""
 
     # Advanced control
     disable_padded_drafter_batch: bool = False
@@ -1270,6 +1277,19 @@ class SpeculativeConfig:
 
         if not self.use_heterogeneous_vocab:
             self.verify_equal_vocab_size_if_draft_model()
+
+        if self.drafter_lora is not None and self.method in (
+            "ngram",
+            "ngram_gpu",
+            "suffix",
+            "medusa",
+            "mlp_speculator",
+        ):
+            raise ValueError(
+                f"drafter_lora is not supported with method='{self.method}', "
+                "which does not wrap a drafter nn.Module. Use an eagle/eagle3/"
+                "mtp/draft_model method instead."
+            )
         return self
 
     def verify_equal_vocab_size_if_draft_model(self):
