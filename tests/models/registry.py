@@ -886,6 +886,13 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         min_transformers_version="5.8.0",
         is_available_online=False,
     ),
+    # Extracted text-only variant (model_type gemma4_unified_text); served by
+    # the native gemma4 stack via Gemma4ForCausalLM.
+    "Gemma4UnifiedForCausalLM": _HfExamplesInfo(
+        "google/gemma-4-12B-it",
+        min_transformers_version="5.8.0",
+        is_available_online=False,
+    ),
     "Gemma3nForConditionalGeneration": _HfExamplesInfo("google/gemma-3n-E2B-it"),
     "GlmAsrForConditionalGeneration": _HfExamplesInfo(
         "zai-org/GLM-ASR-Nano-2512",
