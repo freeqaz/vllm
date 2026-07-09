@@ -5300,6 +5300,23 @@ class GPUModelRunner(
             new_config = update_config(config, config_overrides)
             setattr(self, config_name, new_config)
 
+    def _maybe_reset_drafter_lora(self) -> None:
+        """Restore the drafter manager to exactly the static adapter.
+
+        Warmup/capture register dummy adapters in the drafter manager and, with
+        ``remove_lora=False`` (capture), leave them behind -- shadowing the
+        static adapter, which shares the fixed internal id. Mirror the target's
+        ``maybe_remove_all_loras`` teardown, then re-register the real static
+        adapter so serve-time ``propose`` activates the correct weights rather
+        than a leftover dummy. No-op when drafter LoRA is disabled.
+        """
+        manager = getattr(self, "drafter_lora_manager", None)
+        request = getattr(self, "drafter_lora_request", None)
+        if manager is None or request is None:
+            return
+        manager.remove_all_adapters()
+        manager.add_adapter(request)
+
     def _maybe_load_drafter_lora(self) -> None:
         """Wrap the draft model with its own LoRA manager when enabled.
 
@@ -5349,6 +5366,9 @@ class GPUModelRunner(
         )
         self.drafter_lora_manager.add_adapter(drafter_lora_request)
         drafter.attach_lora_manager(self.drafter_lora_manager, drafter_lora_request)
+        # Kept so warmup/capture teardown can re-register the real static
+        # adapter after dummy adapters churn the drafter manager's slot table.
+        self.drafter_lora_request = drafter_lora_request
 
     @instrument(span_name="Loading (GPU)")
     def load_model(self, load_dummy_weights: bool = False) -> None:
@@ -6257,12 +6277,27 @@ class GPUModelRunner(
                 ):
                     use_cudagraphs = False
 
-                self.drafter.dummy_run(
-                    num_tokens,
-                    use_cudagraphs=use_cudagraphs,
-                    is_graph_capturing=is_graph_capturing,
-                    slot_mappings=slot_mappings,
-                )
+                # Mirror the target's dummy-LoRA context for the drafter
+                # manager so the captured drafter graph includes the LoRA
+                # kernels. Reuse the same num_active_loras as the target so the
+                # capture keys line up under cudagraph_specialize_lora; the
+                # padded per-pass drafter mapping is (re)applied inside
+                # dummy_run via _maybe_set_dummy_draft_loras.
+                drafter_lora_manager = getattr(self, "drafter_lora_manager", None)
+                with self.maybe_dummy_run_with_lora(
+                    self.lora_config if drafter_lora_manager is not None else None,
+                    num_scheduled_tokens,
+                    num_sampled_tokens,
+                    remove_lora,
+                    num_active_loras,
+                    manager=drafter_lora_manager,
+                ):
+                    self.drafter.dummy_run(
+                        num_tokens,
+                        use_cudagraphs=use_cudagraphs,
+                        is_graph_capturing=is_graph_capturing,
+                        slot_mappings=slot_mappings,
+                    )
 
         # We register layerwise NVTX hooks here after the first dynamo tracing is
         # done to avoid nvtx operations in hook functions being traced by
@@ -6844,6 +6879,7 @@ class GPUModelRunner(
                 key_set.clear()
             self.cudagraph_dispatcher.keys_initialized = False
             self.maybe_remove_all_loras(self.lora_config)
+            self._maybe_reset_drafter_lora()
             self._cleanup_profiling_kv_cache()
             compilation_counter.num_cudagraph_captured = saved_num_cudagraph_captured
 
@@ -7069,6 +7105,7 @@ class GPUModelRunner(
             )
             torch.accelerator.synchronize()
         self.maybe_remove_all_loras(self.lora_config)
+        self._maybe_reset_drafter_lora()
 
     def initialize_attn_backend(
         self,
