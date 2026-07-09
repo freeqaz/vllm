@@ -28,6 +28,7 @@ from vllm.config import (
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.config.kernel import IrOpPriorityConfig
 from vllm.config.load import LoadConfig
+from vllm.config.lora import LoRAConfig
 from vllm.config.utils import get_field
 from vllm.config.vllm import (
     OPTIMIZATION_LEVEL_TO_CONFIG,
@@ -1647,3 +1648,50 @@ def test_load_config_rejects_invalid_safetensors_load_strategy():
 def test_load_config_rejects_non_string_load_format(bad_load_format):
     with pytest.raises(pydantic.ValidationError):
         LoadConfig(load_format=bad_load_format)
+
+
+@pytest.mark.parametrize("method", ["ngram", "ngram_gpu"])
+def test_speculative_config_drafter_lora_rejects_non_module_methods(method):
+    # drafter_lora is only valid for nn.Module-based proposers; the ngram
+    # family wraps no drafter module, so setting it must fail loudly.
+    with pytest.raises(ValidationError, match="drafter_lora"):
+        SpeculativeConfig(
+            method=method,
+            num_speculative_tokens=2,
+            drafter_lora="/not/a/real/path",
+        )
+
+
+def test_speculative_config_drafter_lora_defaults_to_none():
+    spec = SpeculativeConfig(method="ngram", num_speculative_tokens=2)
+    assert spec.drafter_lora is None
+
+
+def test_drafter_lora_requires_enable_lora():
+    # The enable-lora gate lives on VllmConfig because SpeculativeConfig
+    # cannot see lora_config. draft_model over a single small model keeps
+    # this config-only (no weight load).
+    model_config = ModelConfig(
+        model="facebook/opt-125m", runner="generate", max_model_len=128
+    )
+
+    def make_spec():
+        return SpeculativeConfig(
+            target_model_config=model_config,
+            target_parallel_config=ParallelConfig(),
+            model="facebook/opt-125m",
+            method="draft_model",
+            num_speculative_tokens=2,
+            drafter_lora="/not/a/real/path",
+        )
+
+    with pytest.raises(ValidationError, match="requires LoRA to be enabled"):
+        VllmConfig(model_config=model_config, speculative_config=make_spec())
+
+    # With LoRA enabled the drafter_lora gate passes.
+    vllm_config = VllmConfig(
+        model_config=model_config,
+        speculative_config=make_spec(),
+        lora_config=LoRAConfig(),
+    )
+    assert vllm_config.speculative_config.drafter_lora == "/not/a/real/path"

@@ -4,6 +4,7 @@
 Define LoRA functionality mixin for model runners.
 """
 
+import copy
 from contextlib import contextmanager
 from typing import TypeAlias
 
@@ -28,22 +29,77 @@ logger = init_logger(__name__)
 
 # Defined as a mixin for GPUModelRunner
 class LoRAModelRunnerMixin:
+    def _build_lora_manager(
+        self,
+        model: nn.Module,
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ) -> LRUCacheWorkerLoRAManager:
+        if not supports_lora(model):
+            raise ValueError(f"{model.__class__.__name__} does not support LoRA yet.")
+
+        return LRUCacheWorkerLoRAManager(
+            vllm_config,
+            device,
+            model.embedding_modules,
+        )
+
     def load_lora_model(
         self,
         model: nn.Module,
         vllm_config: VllmConfig,
         device: torch.device,
     ) -> nn.Module:
-        if not supports_lora(model):
-            raise ValueError(f"{model.__class__.__name__} does not support LoRA yet.")
-
         # Add LoRA Manager to the Model Runner
-        self.lora_manager = LRUCacheWorkerLoRAManager(
-            vllm_config,
-            device,
-            model.embedding_modules,
-        )
+        self.lora_manager = self._build_lora_manager(model, vllm_config, device)
         return self.lora_manager.create_lora_manager(model, vllm_config)
+
+    def load_drafter_lora_model(
+        self,
+        drafter_model: nn.Module,
+        draft_vllm_config: VllmConfig,
+        device: torch.device,
+    ) -> nn.Module:
+        """Build a second, drafter-scoped LoRA manager over the draft model.
+
+        ``draft_vllm_config`` must carry a drafter-scoped ``lora_config`` (see
+        ``build_drafter_lora_config``) and the *draft* model's vocab, since
+        ``LRUCacheWorkerLoRAManager`` reads both from it. Raises if the drafter
+        model class does not implement ``SupportsLoRA`` (R5: an explicit
+        operator opt-in must fail loud, never be silently ignored).
+        """
+        self.drafter_lora_manager = self._build_lora_manager(
+            drafter_model, draft_vllm_config, device
+        )
+        return self.drafter_lora_manager.create_lora_manager(
+            drafter_model, draft_vllm_config
+        )
+
+    @staticmethod
+    def build_drafter_lora_config(target_lora_config: LoRAConfig) -> LoRAConfig:
+        """Derive the drafter LoRA config from the target's.
+
+        The drafter shares the target's already-LoRA-wrapped ``embed_tokens`` /
+        ``lm_head`` (EAGLE/MTP default). ``target_modules=None`` (the default)
+        matches every module, so the drafter manager's ``_create_lora_modules``
+        walk would hit those shared layers and ``set_mapping`` them to the
+        drafter's punica wrapper -- silently corrupting the target rather than
+        crashing (``can_replace_layer``'s strict ``type(x) is`` check returns the
+        wrapped layer unchanged, then the rebind sticks). Forcing a
+        projection-only allowlist keeps the drafter manager off shared modules
+        (R3).
+        """
+        drafter_lora_config = copy.deepcopy(target_lora_config)
+        drafter_lora_config.target_modules = [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ]
+        return drafter_lora_config
 
     def _set_active_loras(
         self,
@@ -51,8 +107,11 @@ class LoRAModelRunnerMixin:
         token_lora_mapping: tuple[int, ...],
         lora_requests: set[LoRARequest],
         mapping_type: LoRAMappingType = LoRAMappingType.LANGUAGE,
+        manager: LRUCacheWorkerLoRAManager | None = None,
     ) -> None:
-        self._ensure_lora_enabled()
+        if manager is None:
+            self._ensure_lora_enabled()
+            manager = self.lora_manager
 
         # Set is_prefill to True, so we always use the SGMV kernels on
         # non-cuda platforms.
@@ -64,10 +123,10 @@ class LoRAModelRunnerMixin:
             is_prefill=True,
             type=mapping_type,
         )
-        self.lora_manager.set_active_adapters(lora_requests, lora_mapping)
+        manager.set_active_adapters(lora_requests, lora_mapping)
 
-    def _ensure_lora_enabled(self) -> None:
-        if not hasattr(self, "lora_manager"):
+    def _ensure_lora_enabled(self, manager_attr: str = "lora_manager") -> None:
+        if not hasattr(self, manager_attr):
             raise RuntimeError("LoRA is not enabled. Use --enable-lora to enable LoRA.")
 
     def set_active_loras(
@@ -92,21 +151,24 @@ class LoRAModelRunnerMixin:
 
     @contextmanager
     def maybe_setup_dummy_loras(
-        self, lora_config: LoRAConfig | None, remove_lora: bool = True
+        self,
+        lora_config: LoRAConfig | None,
+        remove_lora: bool = True,
+        manager: LRUCacheWorkerLoRAManager | None = None,
     ):
         if lora_config is None:
             yield
         else:
             # __enter__ code
-            assert self.lora_manager is not None, "LoRA is not enabled"
+            if manager is None:
+                manager = self.lora_manager
+            assert manager is not None, "LoRA is not enabled"
 
             num_loras = lora_config.max_loras
             lora_warmup_rank: int = (
                 lora_config.max_lora_rank if lora_config.max_lora_rank < 8 else 8
             )
-            lora_warmup_rank = self.lora_manager.get_dummy_lora_warmup_rank(
-                lora_warmup_rank
-            )
+            lora_warmup_rank = manager.get_dummy_lora_warmup_rank(lora_warmup_rank)
             # Make dummy lora requests
             lora_requests: set[LoRARequest] = {
                 LoRARequest(
@@ -117,17 +179,17 @@ class LoRAModelRunnerMixin:
                 for lora_id in range(1, num_loras + 1)
             }
 
-            with self.lora_manager.dummy_lora_cache():
+            with manager.dummy_lora_cache():
                 # Add the dummy LoRAs here so _set_active_loras doesn't try to
                 # load from disk.
                 for lr in lora_requests:
-                    self.lora_manager.add_dummy_lora(lr, rank=lora_warmup_rank)
+                    manager.add_dummy_lora(lr, rank=lora_warmup_rank)
 
                 yield
 
             # __exit__ code
             if remove_lora:
-                self.lora_manager.remove_all_adapters()
+                manager.remove_all_adapters()
 
     @contextmanager
     def maybe_select_dummy_loras(
@@ -137,6 +199,7 @@ class LoRAModelRunnerMixin:
         mapping_type: LoRAMappingType = LoRAMappingType.LANGUAGE,
         num_sampled_tokens: np.ndarray | None = None,
         num_active_loras: int = 0,
+        manager: LRUCacheWorkerLoRAManager | None = None,
     ):
         """
         Context manager to select dummy LoRAs for capture/warmup.
@@ -157,7 +220,9 @@ class LoRAModelRunnerMixin:
             yield
         else:
             # __enter__ code
-            assert self.lora_manager is not None, "LoRA is not enabled"
+            if manager is None:
+                manager = self.lora_manager
+            assert manager is not None, "LoRA is not enabled"
 
             num_reqs = len(num_scheduled_tokens)
             max_loras = lora_config.max_loras
@@ -229,6 +294,7 @@ class LoRAModelRunnerMixin:
                 tuple(token_lora_mapping),
                 lora_requests,
                 mapping_type,
+                manager=manager,
             )
 
             yield
@@ -242,6 +308,7 @@ class LoRAModelRunnerMixin:
         remove_lora: bool = True,
         num_active_loras: int = 0,
         mapping_type: LoRAMappingType = LoRAMappingType.LANGUAGE,
+        manager: LRUCacheWorkerLoRAManager | None = None,
     ):
         """
         Context manager for dummy runs with LoRA.
@@ -253,15 +320,19 @@ class LoRAModelRunnerMixin:
             remove_lora: Whether to remove LoRAs after the context exits.
             num_active_loras: Number of distinct active LoRAs to use.
                 LoRA is activated when num_active_loras > 0.
+            manager: LoRA manager to drive; defaults to the target
+                ``self.lora_manager``. Pass ``self.drafter_lora_manager`` to run
+                the drafter's warmup/capture.
         """
         with (
-            self.maybe_setup_dummy_loras(lora_config, remove_lora),
+            self.maybe_setup_dummy_loras(lora_config, remove_lora, manager=manager),
             self.maybe_select_dummy_loras(
                 lora_config,
                 num_scheduled_tokens,
                 mapping_type,
                 num_sampled_tokens,
                 num_active_loras,
+                manager=manager,
             ),
         ):
             yield

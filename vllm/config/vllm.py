@@ -930,6 +930,17 @@ class VllmConfig:
             self.lora_config.verify_with_model_config(self.model_config)
 
         if (
+            self.speculative_config is not None
+            and self.speculative_config.drafter_lora is not None
+            and self.lora_config is None
+        ):
+            raise ValueError(
+                "speculative_config.drafter_lora requires LoRA to be enabled. "
+                "Pass --enable-lora (and the target --lora-modules) to serve a "
+                "drafter LoRA adapter."
+            )
+
+        if (
             self.mamba_config.enable_stochastic_rounding
             and self.cache_config.mamba_ssm_cache_dtype != "float16"
         ):

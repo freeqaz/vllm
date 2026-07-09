@@ -1099,3 +1099,43 @@ def test_target_modules_match_packed_runtime_modules(
         ],
         vllm_config=default_vllm_config,
     )
+
+
+def test_build_drafter_lora_config_is_projection_only():
+    """R3: the drafter LoRA config must always carry a concrete, projection-only
+    target_modules allowlist so the drafter manager never wraps the shared
+    embed_tokens / lm_head (which target_modules=None would silently corrupt)."""
+    from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
+
+    target = LoRAConfig(max_lora_rank=32, max_loras=4, target_modules=None)
+    drafter = LoRAModelRunnerMixin.build_drafter_lora_config(target)
+
+    assert drafter.target_modules == [
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+    ]
+    assert "embed_tokens" not in drafter.target_modules
+    assert "lm_head" not in drafter.target_modules
+    # Other knobs are inherited; the source config is not mutated.
+    assert drafter.max_lora_rank == 32
+    assert drafter.max_loras == 4
+    assert target.target_modules is None
+
+
+def test_load_drafter_lora_model_raises_on_non_supports_lora():
+    """R5: an explicit drafter_lora opt-in over a proposer whose model class does
+    not implement SupportsLoRA must fail loud, not be silently ignored."""
+    from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
+
+    class PlainModel(nn.Module):
+        pass
+
+    mixin = LoRAModelRunnerMixin()
+    with pytest.raises(ValueError, match="does not support LoRA"):
+        mixin.load_drafter_lora_model(PlainModel(), None, DEVICE_TYPE)
+    assert not hasattr(mixin, "drafter_lora_manager")
