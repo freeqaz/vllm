@@ -109,6 +109,11 @@ _TEXT_GENERATION_MODELS = {
     "Rnj1ForCausalLM": ("rnj1", "Rnj1ForCausalLM"),
     "Gemma3nForCausalLM": ("gemma3n", "Gemma3nForCausalLM"),
     "Gemma4ForCausalLM": ("gemma4", "Gemma4ForCausalLM"),
+    # Extracted text-only Gemma4 Unified (model_type gemma4_unified_text). Its
+    # flat config is handled by _get_text_config (gemma4.py); per-layer
+    # head_dim/global_head_dim + attention_k_eq_v are already implemented in
+    # gemma4.py, so the same native stack serves it correctly.
+    "Gemma4UnifiedForCausalLM": ("gemma4", "Gemma4ForCausalLM"),
     "Qwen3NextForCausalLM": ("qwen3_next", "Qwen3NextForCausalLM"),
     "GlmForCausalLM": ("glm", "GlmForCausalLM"),
     "Glm4ForCausalLM": ("glm4", "Glm4ForCausalLM"),
