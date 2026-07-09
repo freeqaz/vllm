@@ -17,6 +17,7 @@ from vllm.config import (
 )
 
 if TYPE_CHECKING:
+    from vllm.lora.request import LoRARequest
     from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
     from vllm.v1.spec_decode.vocab_mapping import VocabMapping
 
@@ -104,6 +105,10 @@ class SpecDecodeBaseProposer:
         # drafter LoRA is disabled. When set, propose() drives it to build the
         # per-pass draft LoRA mapping.
         self.lora_manager: LRUCacheWorkerLoRAManager | None = None
+        # The single static drafter adapter (MVP Cut 1), also set at attach
+        # time. Its int id drives the per-request mapping vector.
+        self._draft_lora_request: LoRARequest | None = None
+        self._draft_lora_id = 0
 
         self.device = device
         self.dtype = vllm_config.model_config.dtype
@@ -586,6 +591,17 @@ class SpecDecodeBaseProposer:
             self._determine_batch_execution_and_padding(num_tokens)
         )
 
+        # Pass-0 draft LoRA mapping: repeat the per-request id vector by each
+        # request's query length, padded to the forward's num_input_tokens.
+        # Gated on the manager so nothing new runs on the hot path when drafter
+        # LoRA is disabled.
+        if self.lora_manager is not None:
+            query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
+            per_req_query_lengths = (
+                query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
+            ).numpy()
+            self._apply_draft_loras(batch_size, per_req_query_lengths, num_input_tokens)
+
         model_kwargs, slot_mapping_size = self.build_model_inputs_first_pass(
             num_tokens, num_input_tokens, mm_embed_inputs
         )
@@ -683,6 +699,12 @@ class SpecDecodeBaseProposer:
         cudagraph_runtime_mode, input_batch_size, batch_size_across_dp = (
             self._determine_batch_execution_and_padding(batch_size)
         )
+
+        # Loop draft LoRA mapping: one token per request (repeat-by-1), padded
+        # to input_batch_size. Constant across all loop iterations, so set once
+        # before the loop (set_adapter_mapping early-outs on the unchanged
+        # mapping anyway).
+        self._apply_draft_loras(batch_size, None, input_batch_size)
 
         common_attn_metadata.num_actual_tokens = batch_size
         common_attn_metadata.max_query_len = 1
@@ -1351,15 +1373,77 @@ class SpecDecodeBaseProposer:
             )
         return model
 
-    def attach_lora_manager(self, lora_manager: "LRUCacheWorkerLoRAManager") -> None:
+    def attach_lora_manager(
+        self,
+        lora_manager: "LRUCacheWorkerLoRAManager",
+        lora_request: "LoRARequest",
+    ) -> None:
         """Attach the drafter-scoped LoRA manager built by the runner.
 
         The manager is constructed in ``gpu_model_runner.load_model`` after the
         draft model is wrapped, keeping ``vllm/v1/spec_decode`` free of
-        manager-construction imports. The proposer only holds the handle so
-        per-pass draft LoRA mapping can drive it inside ``propose``.
+        manager-construction imports. The proposer holds the handle plus the
+        single static adapter (``lora_request``, already registered in the
+        manager's slot table) so ``propose`` can build the per-pass draft LoRA
+        mapping.
         """
         self.lora_manager = lora_manager
+        self._draft_lora_request = lora_request
+        self._draft_lora_id = lora_request.lora_int_id
+
+    def _apply_draft_loras(
+        self,
+        num_reqs: int,
+        per_req_lengths: np.ndarray | None,
+        padded_len: int,
+    ) -> None:
+        """Activate the static drafter LoRA for the next draft forward.
+
+        Builds a punica token->lora mapping whose length equals the *padded*
+        forward token count exactly: real query positions carry the drafter
+        adapter id, trailing padding rows carry ``-1`` (no-lora). The padding
+        is load-bearing under cudagraphs -- the captured LoRA kernel indexes
+        ``_token_lora_indices[:padded_len]`` on every replay, so any row left
+        short would read a stale index from a previous step. The manager writes
+        those indices into its persistent punica buffers in place, keeping the
+        buffer object identity stable across calls. No-op when drafter LoRA is
+        disabled.
+
+        Args:
+            num_reqs: Number of requests in the batch (constant across the
+                whole ``propose`` call).
+            per_req_lengths: Per-request query lengths for the pass-0 layout;
+                the id vector is repeated by these. ``None`` for the
+                autoregressive loop, where each request contributes one token.
+            padded_len: Padded forward token count to pad the mapping to
+                (``num_input_tokens`` for pass 0, ``input_batch_size`` for the
+                loop).
+        """
+        if self.lora_manager is None:
+            return
+
+        from vllm.lora.layers import LoRAMapping
+
+        # MVP Cut 1: one static adapter for all requests. Kept as a per-request
+        # vector (not a scalar) so Cut 2 can swap the source -- a real
+        # per-request drafter-lora-id array -- without changing the shape.
+        ids = np.full(num_reqs, self._draft_lora_id, dtype=np.int32)
+        token_ids = ids if per_req_lengths is None else np.repeat(ids, per_req_lengths)
+
+        token_lora_mapping = np.full(padded_len, -1, dtype=np.int32)
+        token_lora_mapping[: token_ids.shape[0]] = token_ids
+
+        # is_prefill is ignored on CUDA (same kernels for prefill/decode); it
+        # only selects SGMV vs BGMV on other platforms. Repeats with an
+        # unchanged mapping early-out in set_adapter_mapping, so setting the
+        # loop mapping once before the loop is cheap.
+        mapping = LoRAMapping(
+            token_lora_mapping.tolist(),
+            ids.tolist(),
+            is_prefill=True,
+        )
+        assert self._draft_lora_request is not None
+        self.lora_manager.set_active_adapters({self._draft_lora_request}, mapping)
 
     def load_model(self, target_model: nn.Module) -> None:
         target_attn_layer_names = set(
