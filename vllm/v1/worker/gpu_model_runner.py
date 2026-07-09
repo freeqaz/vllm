@@ -55,6 +55,7 @@ from vllm.forward_context import (
 )
 from vllm.logger import init_logger
 from vllm.lora.layers import LoRAMapping, LoRAMappingType
+from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.attention import Attention, MLAAttention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
@@ -5198,6 +5199,55 @@ class GPUModelRunner(
             new_config = update_config(config, config_overrides)
             setattr(self, config_name, new_config)
 
+    def _maybe_load_drafter_lora(self) -> None:
+        """Wrap the draft model with its own LoRA manager when enabled.
+
+        Gated on ``--enable-lora`` plus ``speculative_config.drafter_lora`` and a
+        present drafter. Must run after ``self.drafter.load_model`` (so shared
+        embed/lm_head are already rebound to the target's base weights) and
+        before the drafter ``BreakableCUDAGraphWrapper`` (so the ``*WithLoRA``
+        projection layers land inside the captured module tree).
+
+        The drafter manager is scoped by ``build_drafter_lora_config`` to the
+        draft's own projection modules, so ``_create_lora_modules`` never touches
+        modules the target manager owns. The single static adapter named by
+        ``drafter_lora`` is applied to every request under a fixed internal id.
+        """
+        spec_config = self.speculative_config
+        drafter = getattr(self, "drafter", None)
+        if not (
+            self.lora_config
+            and spec_config is not None
+            and spec_config.drafter_lora
+            and drafter is not None
+            and getattr(drafter, "model", None) is not None
+        ):
+            return
+
+        # Base the draft-scoped config on the proposer's own draft config, then
+        # override the two load-bearing fields: the draft model_config (so the
+        # manager sees the draft vocab) and a projection-only lora_config (so it
+        # stays off the shared, target-owned embed/lm_head). Copy + set attrs
+        # instead of dataclasses.replace to avoid re-running VllmConfig
+        # __post_init__ verification against the swapped model_config.
+        draft_vllm_config = copy(drafter._create_draft_vllm_config())
+        draft_vllm_config.model_config = spec_config.draft_model_config
+        draft_vllm_config.lora_config = self.build_drafter_lora_config(self.lora_config)
+        drafter.model = self.load_drafter_lora_model(
+            drafter.model, draft_vllm_config, self.device
+        )
+        drafter.attach_lora_manager(self.drafter_lora_manager)
+
+        # Cut 1 serves one static drafter adapter for all requests, so it is
+        # registered once under a fixed internal id in the drafter manager's own
+        # slot table (the scheduler budgets only the target id).
+        drafter_lora_request = LoRARequest(
+            lora_name="__drafter__",
+            lora_int_id=1,
+            lora_path=spec_config.drafter_lora,
+        )
+        self.drafter_lora_manager.add_adapter(drafter_lora_request)
+
     @instrument(span_name="Loading (GPU)")
     def load_model(self, load_dummy_weights: bool = False) -> None:
         """
@@ -5257,6 +5307,8 @@ class GPUModelRunner(
                         assert hasattr(self.drafter, "set_eplb_state")
                         self.drafter.set_eplb_state(self.eplb_state)
                         eplb_models += 1
+
+                self._maybe_load_drafter_lora()
 
                 self._setup_eagle3_aux_hidden_state_outputs()
 
