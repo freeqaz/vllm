@@ -65,6 +65,23 @@ from vllm.v1.worker.utils import AttentionGroup
 logger = init_logger(__name__)
 
 
+def _unwrap_lora_base_layer(layer: nn.Module) -> nn.Module:
+    """Return the underlying base weight if ``layer`` is a LoRA wrapper.
+
+    When ``--enable-lora`` is active the target's ``embed_tokens``/``lm_head``
+    are replaced by ``*WithLoRA`` wrappers whose punica mapping is driven by the
+    target's per-step schedule. Sharing such a wrapper into the drafter would
+    make draft passes apply the target's stale per-token LoRA deltas (a silent
+    acceptance-rate loss). Share the unwrapped base weight instead; a drafter
+    that needs its own embedding LoRA must bind it through its own manager.
+    """
+    from vllm.lora.layers import BaseLayerWithLoRA
+
+    if isinstance(layer, BaseLayerWithLoRA):
+        return layer.base_layer
+    return layer
+
+
 class SpecDecodeBaseProposer:
     def __init__(
         self,
@@ -1500,7 +1517,9 @@ class SpecDecodeBaseProposer:
             if share_embeddings:
                 if hasattr(self.model.model, "embed_tokens"):
                     del self.model.model.embed_tokens
-                self.model.model.embed_tokens = target_embed_tokens
+                self.model.model.embed_tokens = _unwrap_lora_base_layer(
+                    target_embed_tokens
+                )
         else:
             logger.info(
                 "The draft model's vocab embedding will be loaded separately"
@@ -1554,9 +1573,15 @@ class SpecDecodeBaseProposer:
             )
 
         if share_lm_head and hasattr(target_language_model, "lm_head"):
+            # Symmetric guard with _maybe_share_embeddings: unwrap a LoRA
+            # wrapper before sharing. lm_head is a ParallelLMHead subclass and
+            # is not wrapped as an embedding-LoRA layer today (its LoRA lives on
+            # logits_processor), so this is inert but keeps the two paths aligned
+            # and safe if that ever changes.
+            target_lm_head = _unwrap_lora_base_layer(target_language_model.lm_head)
             if hasattr(self.model, "lm_head"):
                 del self.model.lm_head
-            self.model.lm_head = target_language_model.lm_head
+            self.model.lm_head = target_lm_head
 
             # MTP models call compute_logits via shared_head.head (a
             # ParallelLMHead inside each MTP layer), not self.model.lm_head.
@@ -1571,7 +1596,7 @@ class SpecDecodeBaseProposer:
                     sh = getattr(layer, "shared_head", None)
                     if sh is not None and hasattr(sh, "head"):
                         del sh.head
-                        sh.head = target_language_model.lm_head
+                        sh.head = target_lm_head
                         logger.info(
                             "Shared target model lm_head with MTP shared_head.head."
                         )
