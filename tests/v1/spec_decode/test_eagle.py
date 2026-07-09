@@ -25,6 +25,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.load import LoadConfig
+from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.models.llama import LlamaForCausalLM
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -829,6 +830,80 @@ def test_load_model(
         assert proposer.model.model.embed_tokens is not target_model.model.embed_tokens
     else:
         assert proposer.model.model.embed_tokens is target_model.model.embed_tokens
+
+
+@pytest.mark.parametrize("method", ["eagle", "eagle3"])
+@mock.patch("vllm.v1.spec_decode.llm_base_proposer.get_pp_group")
+@mock.patch("vllm.v1.spec_decode.llm_base_proposer.get_layers_from_vllm_config")
+@mock.patch("vllm.v1.spec_decode.llm_base_proposer.get_model")
+def test_load_model_shares_base_layer_not_lora_wrapper(
+    mock_get_model,
+    mock_get_layers,
+    mock_get_pp_group,
+    method,
+):
+    """Regression test for the shared-modules stale-LoRA bug.
+
+    When ``--enable-lora`` is on, the target's ``embed_tokens``/``lm_head`` are
+    replaced by ``*WithLoRA`` wrappers whose punica mapping is driven by the
+    target's schedule. Sharing the wrapper into the drafter would make draft
+    passes apply the target's stale per-token LoRA deltas. ``load_model`` must
+    therefore share the wrapper's ``base_layer``, never the wrapper itself.
+    """
+    attn_backend = get_attn_backend_list_based_on_platform()[0]
+
+    # Draft model has no embed_tokens/lm_head of its own -> triggers sharing.
+    mock_model = mock.MagicMock()
+    mock_model.model = mock.MagicMock()
+    mock_model.has_own_embed_tokens = False
+    mock_model.has_own_lm_head = False
+    mock_get_model.return_value = mock_model
+
+    target_attn_layers = {"target_attn_1": mock.MagicMock()}
+    all_attn_layers = {**target_attn_layers, "draft_extra_attn": mock.MagicMock()}
+    mock_get_layers.side_effect = [target_attn_layers, {}, all_attn_layers, {}]
+
+    mock_pp_group = mock.MagicMock()
+    mock_pp_group.world_size = 1
+    mock_get_pp_group.return_value = mock_pp_group
+
+    class _TargetModelStub(LlamaForCausalLM):
+        model: mock.MagicMock
+        lm_head: mock.MagicMock
+
+    target_model = mock.create_autospec(_TargetModelStub, instance=True)
+    target_model.model = mock.MagicMock()
+
+    # A minimal stand-in for VocabParallelEmbeddingWithLoRA: a real
+    # BaseLayerWithLoRA instance wrapping a distinct ``base_layer`` and
+    # proxying ``weight`` to it (as the real wrapper does).
+    class _StubLoRAWrapper(BaseLayerWithLoRA):
+        def __init__(self, base_layer):
+            super().__init__()
+            self.base_layer = base_layer
+
+        @property
+        def weight(self):
+            return self.base_layer.weight
+
+    embed_base = mock.MagicMock(name="embed_base_layer")
+    wrapped_embed = _StubLoRAWrapper(embed_base)
+    target_model.model.embed_tokens = wrapped_embed
+
+    lm_head_base = mock.MagicMock(name="lm_head_base_layer")
+    wrapped_lm_head = _StubLoRAWrapper(lm_head_base)
+    target_model.lm_head = wrapped_lm_head
+
+    proposer = _create_proposer(
+        method, num_speculative_tokens=8, attention_backend=attn_backend
+    )
+    proposer.load_model(target_model)
+
+    # The drafter must bind the unwrapped base weight, not the LoRA wrapper.
+    assert proposer.model.model.embed_tokens is embed_base
+    assert proposer.model.model.embed_tokens is not wrapped_embed
+    assert proposer.model.lm_head is lm_head_base
+    assert proposer.model.lm_head is not wrapped_lm_head
 
 
 @pytest.mark.parametrize("method", ["eagle", "eagle3"])
