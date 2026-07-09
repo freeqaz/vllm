@@ -886,6 +886,13 @@ class Worker(WorkerBase):
             else:
                 self.model_runner._dummy_sampler_run(hidden_states=last_hidden_states)
 
+        # The warmup/capture dummy runs churn the drafter LoRA manager (adding
+        # and removing dummy adapters); this is the last of them, so restore the
+        # single static drafter adapter here so it is registered before serving
+        # in every mode (capture_model is skipped under enforce_eager). No-op
+        # when drafter LoRA is disabled.
+        self.model_runner._maybe_reset_drafter_lora()
+
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
