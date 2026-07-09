@@ -5279,17 +5279,18 @@ class GPUModelRunner(
         drafter.model = self.load_drafter_lora_model(
             drafter.model, draft_vllm_config, self.device
         )
-        drafter.attach_lora_manager(self.drafter_lora_manager)
 
         # Cut 1 serves one static drafter adapter for all requests, so it is
         # registered once under a fixed internal id in the drafter manager's own
-        # slot table (the scheduler budgets only the target id).
+        # slot table (the scheduler budgets only the target id). Hand it to the
+        # proposer so propose() can build the per-pass draft LoRA mapping.
         drafter_lora_request = LoRARequest(
             lora_name="__drafter__",
             lora_int_id=1,
             lora_path=spec_config.drafter_lora,
         )
         self.drafter_lora_manager.add_adapter(drafter_lora_request)
+        drafter.attach_lora_manager(self.drafter_lora_manager, drafter_lora_request)
 
     @instrument(span_name="Loading (GPU)")
     def load_model(self, load_dummy_weights: bool = False) -> None:
