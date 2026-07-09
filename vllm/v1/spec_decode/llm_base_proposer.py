@@ -17,6 +17,7 @@ from vllm.config import (
 )
 
 if TYPE_CHECKING:
+    from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
     from vllm.v1.spec_decode.vocab_mapping import VocabMapping
 
 from vllm.distributed.eplb.eplb_state import EplbState
@@ -97,6 +98,12 @@ class SpecDecodeBaseProposer:
         self.method = self.speculative_config.method
         self.pass_hidden_states_to_model = pass_hidden_states_to_model
         self._share_mtp_indices = False
+
+        # Drafter-scoped LoRA manager. Attached by the runner via
+        # attach_lora_manager after it wraps the draft model; stays None when
+        # drafter LoRA is disabled. When set, propose() drives it to build the
+        # per-pass draft LoRA mapping.
+        self.lora_manager: LRUCacheWorkerLoRAManager | None = None
 
         self.device = device
         self.dtype = vllm_config.model_config.dtype
@@ -1334,6 +1341,16 @@ class SpecDecodeBaseProposer:
                 load_config=self.speculative_config.draft_load_config,
             )
         return model
+
+    def attach_lora_manager(self, lora_manager: "LRUCacheWorkerLoRAManager") -> None:
+        """Attach the drafter-scoped LoRA manager built by the runner.
+
+        The manager is constructed in ``gpu_model_runner.load_model`` after the
+        draft model is wrapped, keeping ``vllm/v1/spec_decode`` free of
+        manager-construction imports. The proposer only holds the handle so
+        per-pass draft LoRA mapping can drive it inside ``propose``.
+        """
+        self.lora_manager = lora_manager
 
     def load_model(self, target_model: nn.Module) -> None:
         target_attn_layer_names = set(
