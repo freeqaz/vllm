@@ -960,13 +960,23 @@ class VllmConfig:
         if (
             self.speculative_config is not None
             and self.speculative_config.drafter_lora is not None
-            and self.lora_config is None
         ):
-            raise ValueError(
-                "speculative_config.drafter_lora requires LoRA to be enabled. "
-                "Pass --enable-lora (and the target --lora-modules) to serve a "
-                "drafter LoRA adapter."
-            )
+            if self.lora_config is None:
+                raise ValueError(
+                    "speculative_config.drafter_lora requires LoRA to be "
+                    "enabled. Pass --enable-lora (and the target "
+                    "--lora-modules) to serve a drafter LoRA adapter."
+                )
+            # torch's AOT-compile path (VLLM_USE_AOT_COMPILE, default-on for
+            # torch>=2.10) wrongly binds the LoRA-wrapped drafter: the captured
+            # inductor graph is traced for the base drafter's fixed input
+            # arity and errors once the punica LoRA tensors join the drafter
+            # forward (KeyError: 'weight' / "too many values to unpack").
+            # The non-AOT piecewise-cudagraph path handles the wrapped drafter
+            # correctly, so disable AOT compile process-wide while keeping
+            # cudagraphs. Set here (before the engine process is spawned) so
+            # the value is inherited; respect an explicit operator override.
+            os.environ.setdefault("VLLM_USE_AOT_COMPILE", "0")
 
         if (
             self.mamba_config.enable_stochastic_rounding
