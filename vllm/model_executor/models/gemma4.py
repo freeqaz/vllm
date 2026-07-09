@@ -65,7 +65,6 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import KVSharingFastPrefillMetadata
-from vllm.v1.attention.selector import get_attn_backend
 
 from .interfaces import (
     EagleModelMixin,
@@ -379,7 +378,6 @@ class Gemma4Attention(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         attn_logits_soft_cap: float | None = None,
-        attn_backend: type | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -508,13 +506,6 @@ class Gemma4Attention(nn.Module):
             # window; the runner keeps the full range and the kernel bounds it
             # per-query here.
             mm_prefix_clamp_sliding_window=self.is_sliding,
-            # For heterogeneous head-dim gemma4 configs (sliding head_dim !=
-            # global_head_dim), Gemma4Model resolves ONE backend valid for the
-            # larger head and forces it on every layer, so sliding (256) and
-            # global (512) layers do not select different backends (which would
-            # cause mixed-backend numerical divergence). None for homogeneous
-            # configs -> Attention selects per-layer as before.
-            attn_backend=attn_backend,
             prefix=f"{prefix}.attn",
         )
 
@@ -561,7 +552,6 @@ class Gemma4DecoderLayer(nn.Module):
         config,
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
-        attn_backend: type | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -607,7 +597,6 @@ class Gemma4DecoderLayer(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             attn_logits_soft_cap=getattr(config, "attn_logit_softcapping", None),
-            attn_backend=attn_backend,
             prefix=f"{prefix}.self_attn",
         )
 
@@ -972,52 +961,6 @@ class Gemma4CrossDecoderLayers(nn.Module):
     enable_if=lambda vllm_config: not vllm_config.cache_config.kv_sharing_fast_prefill
 )
 class Gemma4Model(nn.Module, EagleModelMixin):
-    @staticmethod
-    def _resolve_uniform_attn_backend(config, vllm_config: VllmConfig) -> type | None:
-        """Return one attention backend valid for the larger head size when the
-        config mixes head_dim and global_head_dim, else None.
-
-        Gemma4's global/full-attention layers use ``global_head_dim`` while
-        sliding layers use ``head_dim``. When they differ, per-layer backend
-        selection can land on two different backends (e.g. FlashAttention for
-        256, Triton/Flex for 512 on sm8.x where FA needs FA4 for >256). That
-        mixes backends within one model, which upstream avoids by forcing a
-        single backend (vllm-project/vllm#38887). We resolve the backend the
-        larger-head layers would pick and reuse it for every layer; it is valid
-        for the smaller head too. Returns None for homogeneous configs so their
-        per-layer selection is unchanged (zero behavior change).
-        """
-        head_dim = getattr(config, "head_dim", None)
-        if head_dim is None:
-            return None
-        global_head_dim = getattr(config, "global_head_dim", head_dim)
-        if global_head_dim == head_dim:
-            return None
-
-        model_config = vllm_config.model_config
-        cache_config = vllm_config.cache_config
-        max_head_dim = max(head_dim, global_head_dim)
-        kv_cache_dtype = (
-            cache_config.cache_dtype if cache_config is not None else "auto"
-        )
-        backend = get_attn_backend(
-            max_head_dim,
-            model_config.dtype,
-            kv_cache_dtype,
-            use_mla=False,
-            use_mm_prefix=model_config.is_mm_prefix_lm,
-        )
-        logger.info(
-            "Gemma4: heterogeneous head dims (head_dim=%d, global_head_dim=%d); "
-            "forcing a single attention backend %s (resolved for head_size=%d) "
-            "across all layers to prevent mixed-backend numerical divergence.",
-            head_dim,
-            global_head_dim,
-            backend.get_name(),
-            max_head_dim,
-        )
-        return backend
-
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = _get_text_config(vllm_config.model_config.hf_config)
@@ -1100,25 +1043,12 @@ class Gemma4Model(nn.Module, EagleModelMixin):
             self.per_layer_input_scale = None
             self.per_layer_projection_scale = None
 
-        # Heterogeneous head-dim handling: this arch mixes sliding-attention
-        # layers (head_dim) with global/full-attention layers (global_head_dim,
-        # e.g. 256 vs 512). Attention selects its backend per layer from its own
-        # head_size, so without intervention sliding layers could pick
-        # FlashAttention (valid <= 256) while global layers fall back to
-        # Triton/Flex (512 needs FA4 on sm8.x) -> two different backends inside
-        # one model and mixed-backend numerical divergence. Mirror upstream
-        # (vllm-project/vllm#38887): resolve ONE backend valid for the larger
-        # head size and force it on every Gemma4Attention layer. No effect on
-        # homogeneous-head-dim configs (forced_attn_backend stays None).
-        forced_attn_backend = self._resolve_uniform_attn_backend(config, vllm_config)
-
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: Gemma4DecoderLayer(
                 config,
                 cache_config=cache_config,
                 quant_config=quant_config,
-                attn_backend=forced_attn_backend,
                 prefix=prefix,
             ),
             prefix=f"{prefix}.layers",
