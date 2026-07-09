@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from unittest import mock
 
 import numpy as np
@@ -904,6 +905,130 @@ def test_load_model_shares_base_layer_not_lora_wrapper(
     assert proposer.model.model.embed_tokens is not wrapped_embed
     assert proposer.model.lm_head is lm_head_base
     assert proposer.model.lm_head is not wrapped_lm_head
+
+
+# Random-init drafter LoRA on the 1B draft (7 standard projections, r=16),
+# produced by the plan's create_drafter_lora.py. Present only on the dev box;
+# the drafter-LoRA runner-wiring tests skip when it is absent.
+_DRAFTER_LORA_1B = (
+    "/home/free/code/ai/drafter-lora-plan/artifacts/drafter-lora-rand-1b-std002"
+)
+_DRAFT_MODEL_1B = "unsloth/Llama-3.2-1B-Instruct"
+
+
+def _inspect_drafter_lora(worker):
+    """Introspect the drafter LoRA wiring from inside the worker process.
+
+    Returns only picklable primitives so it survives ``collective_rpc``.
+    """
+    from vllm.lora.model_manager import DEFAULT_LANGUAGE_WRAPPER_KEY
+
+    mr = worker.model_runner
+    result: dict = {
+        "has_drafter": getattr(mr, "drafter", None) is not None,
+        "has_drafter_lora_manager": hasattr(mr, "drafter_lora_manager"),
+    }
+    if not result["has_drafter_lora_manager"]:
+        return result
+
+    drafter_am = mr.drafter_lora_manager._adapter_manager
+    modules = drafter_am.modules
+    result["wrapped_names"] = sorted(modules.keys())
+    result["wrapped_types"] = {n: type(m).__name__ for n, m in modules.items()}
+    result["registered_adapters"] = sorted(mr.drafter_lora_manager.list_adapters())
+    result["wraps_embed_or_head"] = any(
+        n.endswith("embed_tokens") or n.endswith("lm_head") for n in modules
+    )
+
+    # The drafter manager must own a punica wrapper distinct from the target's,
+    # so per-step draft mappings never clobber the target's index buffers.
+    draft_pw = drafter_am.punica_wrapper_mapping.get(DEFAULT_LANGUAGE_WRAPPER_KEY)
+    target_am = mr.lora_manager._adapter_manager
+    target_pw = target_am.punica_wrapper_mapping.get(DEFAULT_LANGUAGE_WRAPPER_KEY)
+    result["distinct_punica"] = draft_pw is not None and draft_pw is not target_pw
+    return result
+
+
+def _build_drafter_lora_llm(monkeypatch, with_drafter_lora: bool):
+    from vllm import LLM
+
+    # The drafter-LoRA wiring lives in the V1 GPU model runner; keep the engine
+    # in-process so collective_rpc can introspect it without cross-process
+    # pickling of the test helper.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
+
+    spec_config: dict = {
+        "method": "draft_model",
+        "model": _DRAFT_MODEL_1B,
+        "num_speculative_tokens": 3,
+    }
+    if with_drafter_lora:
+        spec_config["drafter_lora"] = _DRAFTER_LORA_1B
+
+    return LLM(
+        model=_DRAFT_MODEL_1B,
+        tensor_parallel_size=1,
+        max_model_len=2048,
+        max_num_seqs=4,
+        gpu_memory_utilization=0.45,
+        enforce_eager=True,
+        enable_lora=True,
+        max_loras=1,
+        max_lora_rank=16,
+        speculative_config=spec_config,
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@pytest.mark.skipif(
+    not os.path.isdir(_DRAFTER_LORA_1B), reason="drafter LoRA artifact absent"
+)
+def test_runner_wraps_drafter_lora(monkeypatch):
+    """T2.3: with ``drafter_lora`` set the runner builds a drafter-scoped LoRA
+    manager, wraps the draft's own projection layers, keeps embed/lm_head off
+    the drafter manager (R3), and registers the single static adapter."""
+    from vllm.distributed import cleanup_dist_env_and_memory
+
+    llm = _build_drafter_lora_llm(monkeypatch, with_drafter_lora=True)
+    try:
+        info = llm.collective_rpc(_inspect_drafter_lora)[0]
+    finally:
+        del llm
+        cleanup_dist_env_and_memory()
+
+    assert info["has_drafter"]
+    assert info["has_drafter_lora_manager"]
+    # Exactly the static internal adapter is registered.
+    assert info["registered_adapters"] == [1]
+    # Projection layers are LoRA-wrapped; every wrapped module is a *WithLoRA.
+    assert info["wrapped_types"], "drafter manager wrapped no modules"
+    assert all("LoRA" in t for t in info["wrapped_types"].values())
+    names = " ".join(info["wrapped_names"])
+    assert "qkv_proj" in names and "o_proj" in names
+    assert "gate_up_proj" in names or "down_proj" in names
+    # R3: the projection-only allowlist keeps the drafter manager off the
+    # (shared, target-owned) embed_tokens / lm_head.
+    assert not info["wraps_embed_or_head"]
+    # The drafter manager binds its own punica wrapper, not the target's.
+    assert info["distinct_punica"]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+def test_runner_no_drafter_lora_when_unset(monkeypatch):
+    """T2.3 zero-regression: without ``drafter_lora`` the runner constructs no
+    drafter manager and leaves the drafter untouched."""
+    from vllm.distributed import cleanup_dist_env_and_memory
+
+    llm = _build_drafter_lora_llm(monkeypatch, with_drafter_lora=False)
+    try:
+        info = llm.collective_rpc(_inspect_drafter_lora)[0]
+    finally:
+        del llm
+        cleanup_dist_env_and_memory()
+
+    assert info["has_drafter"]
+    assert not info["has_drafter_lora_manager"]
 
 
 @pytest.mark.parametrize("method", ["eagle", "eagle3"])
