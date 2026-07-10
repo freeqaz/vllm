@@ -1771,3 +1771,54 @@ def test_drafter_lora_requires_enable_lora():
         lora_config=LoRAConfig(),
     )
     assert vllm_config.speculative_config.drafter_lora == "/not/a/real/path"
+
+
+def _v2_unsupported_features_self(spec):
+    """Minimal SimpleNamespace ``self`` for
+    ``_get_v2_model_runner_unsupported_features`` with ``model_config=None`` so
+    only the speculative branch is exercised (mirrors the unbound-method style
+    of ``test_is_default_v2_model_runner_model``)."""
+    return SimpleNamespace(
+        model_config=None,
+        speculative_config=spec,
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            distributed_executor_backend="mp",
+            enable_dbo=False,
+            enable_elastic_ep=False,
+        ),
+        compilation_config=SimpleNamespace(
+            mode=None,
+            pass_config=SimpleNamespace(enable_sp=False),
+        ),
+        cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
+        ec_transfer_config=None,
+    )
+
+
+def test_v2_runner_flags_drafter_lora_unsupported():
+    # An MTP config is otherwise V2-eligible; adding drafter_lora must mark V2
+    # unsupported so dispatch falls back to the V1 runner (the only path whose
+    # proposers carry the drafter-LoRA hooks). Without this, a gemma4-MTP +
+    # drafter_lora config would run on the V2 speculator and silently drop the
+    # adapter.
+    with_lora = SimpleNamespace(
+        method="mtp", drafter_lora="/some/adapter", parallel_drafting=False
+    )
+    unsupported = VllmConfig._get_v2_model_runner_unsupported_features(
+        _v2_unsupported_features_self(with_lora)
+    )
+    assert "drafter LoRA" in unsupported
+
+    # Same config without drafter_lora stays V2-eligible (no spurious fallback).
+    without_lora = SimpleNamespace(
+        method="mtp", drafter_lora=None, parallel_drafting=False
+    )
+    assert (
+        VllmConfig._get_v2_model_runner_unsupported_features(
+            _v2_unsupported_features_self(without_lora)
+        )
+        == []
+    )
