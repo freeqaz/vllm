@@ -2147,6 +2147,15 @@ class VllmConfig:
             ):
                 unsupported.append(f"speculative method '{speculative_config.method}'")
 
+            # The drafter-LoRA seam (drafter_lora_manager, _apply_draft_loras,
+            # _maybe_reset_drafter_lora) lives only on the V1 GPU model runner
+            # and its V1 proposers (SpecDecodeBaseProposer subclasses). The V2
+            # speculator stack (e.g. Gemma4Speculator) has no LoRA integration,
+            # so an MTP config that also sets drafter_lora would silently drop
+            # the adapter on V2. Force V1 so the hooks actually run.
+            if getattr(speculative_config, "drafter_lora", None) is not None:
+                unsupported.append("drafter LoRA")
+
             # V2 EagleSpeculator does not support parallel_drafting (for P-Eagle).
             # DFlash and DSpark use parallel drafting natively in V2 via their
             # own speculators.
