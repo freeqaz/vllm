@@ -50,6 +50,11 @@ logger = init_logger(__name__)
 T = TypeVar("T")
 DEFAULT_LANGUAGE_WRAPPER_KEY = "language_model"
 
+# How many module names to show per side when reporting adapter tensors that
+# no module consumes. Adapters and models both have thousands of keys; a few
+# from each side is enough to see a prefix mismatch.
+LORA_UNCONSUMED_SAMPLE_LIMIT = 5
+
 
 class SupportsLoRAModel(nn.Module, SupportsLoRA): ...
 
@@ -346,8 +351,86 @@ class LoRAModelManager:
         except ValueError:
             pass
 
+    def _consumed_lora_keys(self, lora_model: LoRAModel) -> set[str]:
+        """Keys of `lora_model.loras` reachable from a LoRA-wrapped module.
+
+        Reachability is decided with the same resolution the activation path
+        uses (`_resolve_lora_key`), on FULL module paths — never on leaf
+        names. A leaf-only comparison is exactly the flaw this guard exists
+        to close: an adapter keyed `model.layers.0.self_attn.q_proj` against
+        a model whose wrapped modules live at
+        `language_model.model.layers.0.self_attn.q_proj` has every leaf right
+        and is still a complete no-op.
+        """
+        consumed: set[str] = set()
+        for module_name in self.modules:
+            candidates = (module_name, f"{module_name}.base_layer")
+            for candidate in candidates:
+                # `.base_layer` is the PEFT spelling for the gate_up_proj half
+                # of a fused MoE expert module; `_stack_moe_lora_weights`
+                # consumes it in place without removing it from `loras`.
+                resolved_name = self._resolve_lora_key(lora_model, candidate)
+                if resolved_name is not None:
+                    consumed.add(resolved_name)
+        return consumed
+
+    def _check_adapter_consumed(self, lora_model: LoRAModel) -> None:
+        """Fail loudly on adapter tensors that no module will ever consume.
+
+        Run after packing, so packed parents (`...gate_up_proj`) rather than
+        the sub-module keys they replaced are what has to resolve.
+
+        The check is one-directional, adapter -> model only. A model module
+        without adapter weights is normal and never reported: adapters
+        legitimately target a subset of modules or layers, and some
+        architectures wrap a module on only some layers (Gemma 4 shares K/V
+        on its full-attention layers, so a well-formed adapter carries
+        `v_proj` for 40 of 48 layers). Only tensors the adapter brought that
+        nothing picks up are a defect.
+        """
+        if not lora_model.loras:
+            return
+
+        consumed = self._consumed_lora_keys(lora_model)
+        unconsumed = sorted(set(lora_model.loras) - consumed)
+        if not unconsumed:
+            return
+
+        sample_limit = LORA_UNCONSUMED_SAMPLE_LIMIT
+        if not consumed:
+            # Nothing at all matched: the adapter would load, activate and
+            # contribute exactly zero to the forward pass, today with no
+            # louder signal than a debug log. Show both key spaces so a
+            # prefix mismatch is readable straight off the error.
+            adapter_keys = sorted(lora_model.loras)
+            expected_keys = sorted(self.modules)
+            raise ValueError(
+                f"LoRA adapter (id={lora_model.id}) has "
+                f"{len(adapter_keys)} module weights, none of which map to a "
+                "LoRA-capable module of this model, so applying it would be a "
+                "silent no-op. The module paths most likely carry a different "
+                "prefix than the model's. Adapter module names "
+                f"(showing {min(sample_limit, len(adapter_keys))} of "
+                f"{len(adapter_keys)}): {adapter_keys[:sample_limit]}. "
+                "Expected module names "
+                f"(showing {min(sample_limit, len(expected_keys))} of "
+                f"{len(expected_keys)}): {expected_keys[:sample_limit]}."
+            )
+
+        logger.warning(
+            "LoRA adapter (id=%s) carries %d module weight(s) that no "
+            "LoRA-capable module of this model consumes; they will be "
+            "ignored. Unconsumed module names (showing %d of %d): %s",
+            lora_model.id,
+            len(unconsumed),
+            min(sample_limit, len(unconsumed)),
+            len(unconsumed),
+            unconsumed[:sample_limit],
+        )
+
     def _add_adapter(self, lora: LoRAModel):
         self._create_merged_loras_inplace(lora)
+        self._check_adapter_consumed(lora)
         self._registered_adapters[lora.id] = lora
 
     def pin_adapter(self, lora_id: int) -> bool:
@@ -1117,21 +1200,38 @@ class LoRAModelManager:
             global_num_experts=module.global_num_experts,
         )
 
+    def _resolve_lora_key(self, lora_model: LoRAModel, module_name: str) -> str | None:
+        """Resolve a model module name to the key it uses in `lora_model.loras`.
+
+        Single source of truth for adapter-key lookup: both the activation
+        path (`_get_lora_layer_weights`) and the unconsumed-tensor guard
+        (`_check_adapter_consumed`) go through here, so the guard can never
+        disagree with what activation will actually pick up.
+
+        Returns None when the adapter carries no weights for this module.
+        """
+        if lora_model.check_lora_name(module_name):
+            return module_name
+        if self.is_pooling_model:
+            # If it's a pool model, and the layer name is not found,
+            # remove the prefix 'model.' and search again.
+            stripped_name = module_name.removeprefix("model.")
+            if lora_model.check_lora_name(stripped_name):
+                return stripped_name
+        return None
+
     def _get_lora_layer_weights(
         self, lora_model: LoRAModel, module_name: str
     ) -> LoRALayerWeights | None:
-        org_module_name = module_name
-        if self.is_pooling_model and not lora_model.check_lora_name(module_name):
-            # If it's a pool model, and the layer name is not found,
-            # remove the prefix 'model.' and search again.
-            module_name = module_name.removeprefix("model.")
-            if lora_model.check_lora_name(module_name):
-                org_module_name = module_name
-                logger.info_once(
-                    "For the pool model, successfully loaded the LoRA weights "
-                    "after removing the prefix 'model.'."
-                )
-        return lora_model.get_lora(org_module_name)
+        resolved_name = self._resolve_lora_key(lora_model, module_name)
+        if resolved_name is None:
+            return None
+        if resolved_name != module_name:
+            logger.info_once(
+                "For the pool model, successfully loaded the LoRA weights "
+                "after removing the prefix 'model.'."
+            )
+        return lora_model.get_lora(resolved_name)
 
     def deactivate_adapter(self, adapter_id: int) -> bool:
         if adapter_id not in self._active_adapters:
