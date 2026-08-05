@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import logging
 import os
 
 import pytest
@@ -1139,3 +1140,198 @@ def test_load_drafter_lora_model_raises_on_non_supports_lora():
     with pytest.raises(ValueError, match="does not support LoRA"):
         mixin.load_drafter_lora_model(PlainModel(), None, DEVICE_TYPE)
     assert not hasattr(mixin, "drafter_lora_manager")
+
+
+# The distinctive fragment of the leftover-tensor warning emitted by
+# LoRAModelManager._check_adapter_consumed.
+UNCONSUMED_WARNING_MARKER = "LoRA-capable module of this model consumes"
+
+
+def create_keyed_lora(
+    lora_id: int,
+    model: nn.Module,
+    keyed_modules: dict[str, str],
+    device: torch.device,
+) -> LoRAModel:
+    """Build a LoRAModel whose dict keys are decoupled from the modules the
+    weight shapes come from, so an adapter can be given deliberately wrong
+    module paths (right leaf name, wrong path) with real-looking tensors."""
+    loras: dict[str, LoRALayerWeights] = {}
+    for lora_key, source_module in keyed_modules.items():
+        w = model.get_submodule(source_module).weight
+        loras[lora_key] = LoRALayerWeights(
+            lora_key,
+            8,
+            16,
+            torch.rand([8, w.shape[1]], device=device),
+            torch.rand([w.shape[0], 8], device=device),
+        )
+    return LoRAModel(lora_id, 8, loras)
+
+
+def _consumption_test_manager(model, vllm_config, device) -> LoRAModelManager:
+    return LoRAModelManager(
+        model,
+        2,
+        2,
+        2,
+        LoRAConfig(
+            max_lora_rank=8, max_cpu_loras=2, max_loras=2, lora_dtype=DEFAULT_DTYPE
+        ),
+        device=device,
+        vllm_config=vllm_config,
+    )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_add_adapter_raises_when_no_tensor_is_consumed(
+    default_vllm_config, dist_init, dummy_model, device
+):
+    """An adapter whose module paths are wrong but whose LEAF names are right
+    must fail loudly. The loader's unexpected-module check only compares leaf
+    names, so such an adapter passes validation, gets every tensor dropped at
+    merge/activation time, and serves as a complete no-op.
+    """
+    model = dummy_model
+    model_lora = create_keyed_lora(
+        1,
+        model,
+        {
+            "wrongprefix.dense1": "dense1",
+            "wrongprefix.dense2": "dense2",
+            "wrongprefix.lm_head": "lm_head",
+        },
+        device=device,
+    )
+    manager = _consumption_test_manager(model, default_vllm_config, device)
+
+    with pytest.raises(ValueError) as exc_info:
+        manager.add_adapter(model_lora)
+
+    message = str(exc_info.value)
+    # Both key spaces are in the message so the prefix mismatch is readable
+    # without re-running anything.
+    assert "wrongprefix.dense1" in message
+    assert "'dense1'" in message
+    assert "silent no-op" in message
+    assert 1 not in manager.list_adapters()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_add_adapter_warns_on_leftover_tensors(
+    default_vllm_config, dist_init, dummy_model, device, caplog_vllm
+):
+    """A mostly-correct adapter with a stray module path still loads, but the
+    ignored tensor is named in a warning rather than dropped in silence."""
+    model = dummy_model
+    model_lora = create_keyed_lora(
+        1,
+        model,
+        {
+            "dense1": "dense1",
+            "dense2": "dense2",
+            "lm_head": "lm_head",
+            "bogus.path.dense1": "dense1",
+        },
+        device=device,
+    )
+    manager = _consumption_test_manager(model, default_vllm_config, device)
+
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        assert manager.add_adapter(model_lora)
+
+    assert UNCONSUMED_WARNING_MARKER in caplog_vllm.text
+    assert "bogus.path.dense1" in caplog_vllm.text
+    assert 1 in manager.list_adapters()
+    # The tensors that did match are untouched.
+    assert manager.activate_adapter(1)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_add_adapter_subset_of_modules_is_clean(
+    default_vllm_config, dist_init, dummy_model, device, caplog_vllm
+):
+    """The check is adapter -> model only. An adapter targeting a subset of
+    the model's LoRA-capable modules is well-formed and must not warn: real
+    adapters routinely cover a subset, and some architectures wrap a module
+    on only some layers (Gemma 4 shares K/V on its full-attention layers, so
+    a correct adapter carries v_proj for 40 of 48 layers).
+    """
+    model = dummy_model
+    model_lora = create_lora(1, model, ["layer1.dense1", "dense2"], device=device)
+    manager = _consumption_test_manager(model, default_vllm_config, device)
+
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        assert manager.add_adapter(model_lora)
+
+    assert UNCONSUMED_WARNING_MARKER not in caplog_vllm.text
+    assert manager.activate_adapter(1)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_add_adapter_packed_modules_count_as_consumed(
+    default_vllm_config, dist_init, dummy_model_gate_up, device, caplog_vllm
+):
+    """The check runs after `_create_merged_loras_inplace`, so sub-module
+    keys (`gate_proj`, `up_proj`) are gone and the packed parent
+    (`gate_up_proj`) is what has to resolve. A packed adapter must pass
+    clean, including when one slice of the pack is absent."""
+    model = dummy_model_gate_up
+    model_lora = create_packed_lora(
+        1,
+        model,
+        module_name="gate_up_proj",
+        replaced_module_names=["gate_proj", "up_proj"],
+        device=device,
+    )
+    model_lora1 = create_packed_lora(
+        2,
+        model,
+        module_name="gate_up_proj",
+        replaced_module_names=["gate_proj", "up_proj"],
+        device=device,
+        empty_replaced_module_name="gate_proj",
+    )
+    manager = _consumption_test_manager(model, default_vllm_config, device)
+
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        assert manager.add_adapter(model_lora)
+        assert manager.add_adapter(model_lora1)
+
+    assert UNCONSUMED_WARNING_MARKER not in caplog_vllm.text
+    assert isinstance(model_lora.get_lora("gate_up_proj"), PackedLoRALayerWeights)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_add_adapter_fully_matching_is_clean(
+    default_vllm_config, dist_init, dummy_model, device, caplog_vllm
+):
+    """Every LoRA-capable module covered: no warning, no raise."""
+    model = dummy_model
+    manager = _consumption_test_manager(model, default_vllm_config, device)
+    model_lora = create_lora(1, model, sorted(manager.modules), device=device)
+
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        assert manager.add_adapter(model_lora)
+
+    assert UNCONSUMED_WARNING_MARKER not in caplog_vllm.text
+    assert manager.activate_adapter(1)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_add_dummy_adapter_is_clean(
+    default_vllm_config, dist_init, dummy_model, device, caplog_vllm
+):
+    """Warmup profiling registers a dummy adapter built FROM the manager's
+    own module table; it must satisfy the check by construction."""
+    model = dummy_model
+    manager = _consumption_test_manager(model, default_vllm_config, device)
+    dummy_lora = manager.create_dummy_lora(
+        1, rank=8, embedding_modules=EMBEDDING_MODULES
+    )
+
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        assert manager.add_adapter(dummy_lora)
+
+    assert UNCONSUMED_WARNING_MARKER not in caplog_vllm.text
+    assert manager.activate_adapter(1)
