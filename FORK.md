@@ -78,7 +78,7 @@ git branch fork-vNEW.REL fork-vX.Y.Z
 git rebase --onto vNEW.REL $OLD_BASE fork-vNEW.REL
 ```
 
-Verification checklist (all steps were run for the v0.26.0 rebase):
+Verification checklist:
 
 1. **Diff parity** — the stack's cumulative diff must be identical on both
    bases (barring deliberately dropped commits):
@@ -102,7 +102,10 @@ Verification checklist (all steps were run for the v0.26.0 rebase):
 
 - All 19 commits applied with zero conflicts; cumulative diff byte-identical
   at `--stat` level to the old base.
-- All fork-added CPU/1-GPU tests pass.
+- All fork-added CPU/1-GPU tests pass, **except** the e2e
+  `test_lora_with_spec_decode.py -k drafter` run, which was killed before
+  completing (host was saturated by unrelated builds). Still to be validated
+  on this base.
 - Known environmental failures, identical on both bases (not regressions):
     - `test_config.py::test_rope_customization`, `::test_is_encoder_decoder
     [meta-llama/...]`, `::test_eagle_draft_model_config` and
