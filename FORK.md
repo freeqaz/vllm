@@ -102,10 +102,15 @@ Verification checklist:
 
 - All 19 commits applied with zero conflicts; cumulative diff byte-identical
   at `--stat` level to the old base.
-- All fork-added CPU/1-GPU tests pass, **except** the e2e
-  `test_lora_with_spec_decode.py -k drafter` run, which was killed before
-  completing (host was saturated by unrelated builds). Still to be validated
-  on this base.
+- All fork-added CPU/1-GPU tests pass, including the e2e
+  `test_lora_with_spec_decode.py -k drafter` run (validated on a rented
+  vast.ai RTX 3090: stock `vllm/vllm-openai:v0.26.0` image with the fork's 11
+  modified `vllm/*.py` files overlaid onto the installed package — the stack
+  is pure Python, so no rebuild was needed. `1 passed in 9m13s`, drafter
+  on/off match ratio 22/24 against a >12 threshold). The local dev-box run
+  had been killed under unrelated load, so this remote run is the record.
+  Wrinkle: the box needed `HF_HUB_DISABLE_XET=1` — the HF xet download
+  backend failed with a network error on that host.
 - Known environmental failures, identical on both bases (not regressions):
     - `test_config.py::test_rope_customization`, `::test_is_encoder_decoder
     [meta-llama/...]`, `::test_eagle_draft_model_config` and
