@@ -9,10 +9,11 @@ the patch stack, and the procedure for rebasing onto new upstream releases.
 
 | Branch | Base | Role |
 | --- | --- | --- |
-| `fork-v0.26.0` | tag `v0.26.0` | **Canonical.** Full patch stack on the newest stable upstream release. New work happens here. |
-| `fork-consolidated` | `bc44f9feb` (`v0.23.1rc0-967-gbc44f9feb`) | Frozen. Full patch stack on the original development base. Kept as the known-good reference until `fork-v0.26.0` is validated on GPU workloads. |
+| `main` | tag `v0.26.0` | **Canonical (default branch).** `fork-v0.26.0` was landed here 2026-08-06 via `merge --no-ff`; tree verified identical to the lane tip. New work happens here. |
+| `fork-v0.26.0` | tag `v0.26.0` | Landed lane, kept for the branch boundary. |
+| `fork-consolidated` | `bc44f9feb` (`v0.23.1rc0-967-gbc44f9feb`) | Frozen. Full patch stack on the original development base, kept as the known-good pre-rebase reference. |
 
-Superseded branches (`main`, `lora-unconsumed-adapter-guard`,
+Superseded branches (`lora-unconsumed-adapter-guard`,
 `feat/drafter-lora-mvp`, `fix/gemma4-unified-text-global-headdim`,
 `fix/spec-decode-shared-embed-stale-lora`) are all patch-equivalent subsets of
 `fork-consolidated` — verified with `git cherry` (every commit reported `-`).
