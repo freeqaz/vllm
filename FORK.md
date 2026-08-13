@@ -1,7 +1,8 @@
 # freeqaz/vllm fork notes
 
 This fork of [vllm-project/vllm](https://github.com/vllm-project/vllm) carries a
-25-commit patch stack, primarily the **drafter-LoRA MVP** (per-request LoRA on
+patch stack of ~20 functional commits plus FORK.md records, primarily the
+**drafter-LoRA MVP** (per-request LoRA on
 the speculative-decoding draft model). This file documents the branch layout,
 the patch stack, and the procedure for rebasing onto new upstream releases.
 
@@ -136,7 +137,9 @@ Verification checklist:
 ### v0.27.1 rebase results (2026-08-13)
 
 Base moved `v0.26.0` → `v0.27.1` (577 upstream commits). Lane `fork-v0.27.1`,
-25 commits, linear (24 rebased + one new fix for the fork/spawn hang below).
+linear: 24 commits rebased from the v0.26.0 stack, plus the fork/spawn fix
+described below and this file's records added on top. (Don't restate an exact
+lane total here — a commit that corrects the count changes the count.)
 
 **Supersession review — nothing upstream replaced any of the three themes:**
 
