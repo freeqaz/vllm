@@ -245,7 +245,9 @@ def drafter_lora_adapters(tmp_path_factory) -> tuple[str, str]:
     return str(target_dir), str(drafter_dir)
 
 
-def _build_drafter_spec_llm(drafter_lora_path: str | None) -> LLM:
+def _build_drafter_spec_llm(
+    drafter_lora_path: str | None, enforce_eager: bool = True
+) -> LLM:
     """Build a ``draft_model`` spec-decode LLM, optionally with a drafter LoRA."""
     speculative_config: dict = {
         "method": "draft_model",
@@ -261,7 +263,7 @@ def _build_drafter_spec_llm(drafter_lora_path: str | None) -> LLM:
         speculative_config=speculative_config,
         max_model_len=2048,
         max_num_seqs=8,
-        enforce_eager=True,
+        enforce_eager=enforce_eager,
         gpu_memory_utilization=0.4,
         enable_lora=True,
         max_loras=1,
@@ -271,9 +273,15 @@ def _build_drafter_spec_llm(drafter_lora_path: str | None) -> LLM:
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA not available")
+# enforce_eager=False is the case that matters: the drafter's warmup/cudagraph
+# capture parity path only runs when graphs are actually captured, and eager
+# mode skips it entirely. Both are kept -- eager isolates a failure to the LoRA
+# plumbing, graphs catch capture-time staleness the eager run cannot see.
+@pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "cudagraph"])
 def test_drafter_lora_is_output_neutral(
     monkeypatch: pytest.MonkeyPatch,
     drafter_lora_adapters: tuple[str, str],
+    enforce_eager: bool,
 ):
     """A drafter LoRA must change draft proposals but never the emitted tokens.
 
@@ -315,7 +323,7 @@ def test_drafter_lora_is_output_neutral(
         )
 
         # Baseline: spec decode with the target LoRA but an unadapted drafter.
-        off_llm = _build_drafter_spec_llm(None)
+        off_llm = _build_drafter_spec_llm(None, enforce_eager=enforce_eager)
         try:
             off_outputs = off_llm.generate(
                 prompts, sampling_params, lora_request=target_lora
@@ -326,7 +334,7 @@ def test_drafter_lora_is_output_neutral(
             cleanup_dist_env_and_memory()
 
         # Feature: the same spec decode, now with the drafter LoRA active.
-        on_llm = _build_drafter_spec_llm(drafter_lora_path)
+        on_llm = _build_drafter_spec_llm(drafter_lora_path, enforce_eager=enforce_eager)
         try:
             on_outputs = on_llm.generate(
                 prompts, sampling_params, lora_request=target_lora
