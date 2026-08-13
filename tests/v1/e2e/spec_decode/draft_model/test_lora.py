@@ -296,6 +296,14 @@ def test_drafter_lora_is_output_neutral(
 
     with monkeypatch.context() as m:
         m.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        # ``drafter_lora_adapters`` loads a transformers+peft model in this
+        # process, after which vLLM's default fork start method deadlocks the
+        # EngineCore in ``CpuGpuBuffer``'s pinned allocation -- it never reaches
+        # "Starting to load model". Reproduced on an unpatched v0.27.1 wheel
+        # with the same fixture and no drafter LoRA, so it is not specific to
+        # this feature; spawn is simply the safe start method once a test has
+        # built a torch model in-process.
+        m.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
         set_random_seed(SEED)
         torch.backends.cudnn.benchmark = False
         torch.backends.cudnn.deterministic = True
