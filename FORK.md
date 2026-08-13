@@ -1,7 +1,7 @@
 # freeqaz/vllm fork notes
 
 This fork of [vllm-project/vllm](https://github.com/vllm-project/vllm) carries a
-19-commit patch stack, primarily the **drafter-LoRA MVP** (per-request LoRA on
+24-commit patch stack, primarily the **drafter-LoRA MVP** (per-request LoRA on
 the speculative-decoding draft model). This file documents the branch layout,
 the patch stack, and the procedure for rebasing onto new upstream releases.
 
@@ -9,14 +9,15 @@ the patch stack, and the procedure for rebasing onto new upstream releases.
 
 | Branch | Base | Role |
 | --- | --- | --- |
-| `main` | tag `v0.26.0` | **Canonical (default branch).** `fork-v0.26.0` was landed here 2026-08-06 via `merge --no-ff`; tree verified identical to the lane tip. New work happens here. |
+| `fork-v0.27.1` | tag `v0.27.1` | **Current lane.** Stack rebased 2026-08-13; not yet landed. |
+| `main` | tag `v0.26.0` | Canonical (default branch) as of the v0.26.0 base. `fork-v0.26.0` was landed here 2026-08-06 and `lora-guard-verify` on 2026-08-13, both via `merge --no-ff`. |
 | `fork-v0.26.0` | tag `v0.26.0` | Landed lane, kept for the branch boundary. |
 | `fork-consolidated` | `bc44f9feb` (`v0.23.1rc0-967-gbc44f9feb`) | Frozen. Full patch stack on the original development base, kept as the known-good pre-rebase reference. |
 
-Superseded branches (`lora-unconsumed-adapter-guard`,
+Superseded branches (`lora-unconsumed-adapter-guard`, `lora-guard-verify`,
 `feat/drafter-lora-mvp`, `fix/gemma4-unified-text-global-headdim`,
 `fix/spec-decode-shared-embed-stale-lora`) are all patch-equivalent subsets of
-`fork-consolidated` — verified with `git cherry` (every commit reported `-`).
+`main` — verified with `git cherry` (every commit reported `-`).
 They are kept for provenance only; do not build on them.
 
 ## The patch stack
@@ -32,10 +33,12 @@ Three themes, in stack order:
 2. **Gemma4 unified-text** (6 commits): `Gemma4UnifiedForCausalLM`
    registration, heterogeneous head-dim fix, tiny-checkpoint builder +
    HF-vs-vLLM parity tooling under `tools/gemma4_tiny_repro/`.
-3. **LoRA robustness** (4 commits): bare `model.` prefix fallback for
+3. **LoRA robustness** (5 commits): bare `model.` prefix fallback for
    `language_model` wrappers (mirror of upstream PR #49525), `None` group
    members tolerated in `expand_packed_lora` (mirror of upstream PR #47640),
-   and a fail-loud guard for adapter tensors no module consumes.
+   a fail-loud guard for adapter tensors no module consumes, and a control
+   test driving that guard over the real `Qwen3_5ForConditionalGeneration`
+   mapper in both prefix regimes (pre-fix it raises, post-fix it is silent).
 
 ### Upstream watch list
 
@@ -50,19 +53,23 @@ git log --oneline --grep="#49525" <new-base>
 If a PR has merged, **drop the corresponding mirror commit** during the rebase
 (it will usually apply cleanly anyway, so this must be checked manually —
 git will not conflict on a semantically duplicate change).
-As of 2026-08-06 neither had merged (checked against `origin/main`).
+As of 2026-08-13 neither had merged — both still `OPEN`, confirmed with
+`gh pr view <n> --repo vllm-project/vllm --json state,mergedAt`, which is more
+reliable than grepping the log for the PR number. Both mirror commits retained.
 
 ## Why a stable tag, not a main commit
 
-`fork-v0.26.0` targets the release tag rather than a recent `origin/main`
+The fork lanes target a release tag rather than a recent `origin/main`
 commit because:
 
 - Tags are fixed, CI-validated points with published wheels
   (`VLLM_USE_PRECOMPILED` works against them).
-- Release tags live on release branches, not on `main` — `v0.26.0` is *not* an
-  ancestor of `origin/main`. Basing on a main commit would mean carrying an
-  unreleased, unvalidated snapshot (~713 commits past the v0.26.0 branch
-  point at the time of the rebase).
+- Release tags live on release branches, not on `main` — neither `v0.26.0` nor
+  `v0.27.1` is an ancestor of `origin/main`. Basing on a main commit would mean
+  carrying an unreleased, unvalidated snapshot (~1017 commits past the v0.26.0
+  branch point as of 2026-08-13).
+- Prefer the newest `vX.Y.Z` over any `rcN`: at the 2026-08-13 rebase `v0.27.2rc0`
+  existed (tagged the previous day) and was passed over for `v0.27.1`.
 - A reproducible base makes "is this breakage ours or upstream's?" answerable.
 
 Revisit per rebase; if a needed upstream feature only exists on `main`, a
@@ -94,10 +101,18 @@ Verification checklist:
    - `tests/v1/spec_decode/test_drafter_lora_mapping.py`
    - `tests/v1/spec_decode/test_drafter_lora_reset_guard.py`
    - `tests/v1/spec_decode/test_eagle.py -k "lora or drafter"`
-   - `tests/v1/e2e/spec_decode/test_lora_with_spec_decode.py -k drafter` (slow;
-     builds a LoRA adapter and runs full spec-decode inference)
+   - `tests/lora/test_qwen3_5_text_lora_prefix_control.py`
+   - `tests/v1/e2e/spec_decode/draft_model/test_lora.py -k drafter` (slow;
+     builds a LoRA adapter and runs full spec-decode inference. Was
+     `tests/v1/e2e/spec_decode/test_lora_with_spec_decode.py` before upstream
+     #50330 reorganised the directory)
 4. **Parity of failures** — any failure on the new base must be reproduced on
    the old base before being written off as environmental.
+5. **Supersession review** — before assuming the stack is still needed, check
+   whether upstream has implemented it independently. Cheapest probes:
+   `git grep -in drafter_lora vNEW -- vllm/`, the registry entries the stack
+   adds, and `git log vOLD..vNEW -- <each patched file>` to see whether the
+   churn is adjacent or unrelated.
 
 ### v0.26.0 rebase results (2026-08-06)
 
@@ -117,6 +132,73 @@ Verification checklist:
     [meta-llama/...]`, `::test_eagle_draft_model_config` and
     `test_eagle.py::test_load_model_shares_base_layer_not_lora_wrapper[eagle/eagle3]`
     require gated `meta-llama` HF repos (401 without a token).
+
+### v0.27.1 rebase results (2026-08-13)
+
+Base moved `v0.26.0` → `v0.27.1` (577 upstream commits). Lane `fork-v0.27.1`,
+24 commits, linear.
+
+**Supersession review — nothing upstream replaced any of the three themes:**
+
+- **Drafter-LoRA: not superseded.** `git grep -in "drafter_lora\|draft_lora"
+  v0.27.1 -- vllm/` returns nothing, and `lora_model_runner_mixin.py` has no
+  `draft`/`role` notion. Upstream did add
+  `tests/v1/e2e/spec_decode/draft_model/test_lora.py`, but it covers LoRA on
+  the **target** with a draft model attached — not LoRA on the drafter.
+- **Gemma4 unified-text: not superseded.** Upstream's registry still has no
+  `Gemma4UnifiedForCausalLM` (text-only, `model_type gemma4_unified_text`)
+  entry; it registers only the `...ForConditionalGeneration` variants.
+- **LoRA robustness: not superseded.** Both mirrored PRs (#47640, #49525) are
+  still `OPEN`, so both mirror commits were kept.
+- Upstream churn on the 11 patched `vllm/` files was unrelated to the stack —
+  the only commits touching `models/utils.py` and `lora/model_manager.py` were
+  a transcription-frontend feature (#48543) and the `FusedMoE` →
+  `FusedMoEFactory` rename (#44941). Three files
+  (`lora_model_runner_mixin.py`, `lora/worker_manager.py`,
+  `lora/layers/column_parallel_linear.py`) had **zero** upstream churn and are
+  byte-identical between the old and new lane tips.
+
+**Rebase mechanics:**
+
+- `main` carried the drafter-LoRA + gemma4 stack **twice** — once as direct
+  commits and once via the `fork-v0.26.0` merge. All 15 pairs were confirmed
+  identical by `git patch-id --stable` before any were dropped; the rebase
+  auto-dropped 9 as empty and 6 were skipped explicitly. The resulting lane is
+  de-duplicated, which is why it is 24 commits and not 39.
+- Two commits (`Register Gemma4Unified…` / `Drop forced-uniform…`) survived as
+  a self-cancelling ±70-line `gemma4.py` pair, because the first copy of the
+  pair had already returned the file to baseline, so the second copy applied
+  cleanly instead of registering as empty. Dropped with a second
+  `rebase --onto`; the resulting tree hash is unchanged, verified against tag
+  `backup-fork-v0.27.1-predrop`.
+- The **only** `--stat` difference vs. the v0.26.0 stack is the e2e test path:
+  upstream #50330 renamed `tests/v1/e2e/spec_decode/test_lora_with_spec_decode.py`
+  → `draft_model/test_lora.py`. That file was always upstream's; our commit
+  adds 213 lines to it. Rename detection carried the addition across correctly
+  — the added lines are identical modulo the diff header. Parity is exact once
+  the path is normalised.
+
+**Verification:**
+
+- Byte-compile of all 11 changed `vllm/*.py` plus changed `tests/` and
+  `tools/`: OK.
+- CPU sweep, `21 passed` (`test_expand_packed_lora`,
+  `test_mm_text_lora_fallback`, `test_qwen3_5_text_lora_prefix_control`,
+  `test_gemma4_head_dim`, `test_drafter_lora_mapping`,
+  `test_drafter_lora_reset_guard`).
+- `test_lora_manager.py` + `test_config.py` + `test_eagle.py`:
+  `212 passed, 5 failed in 9m26s`. The 5 are exactly the environmental set
+  recorded for v0.26.0 (gated `meta-llama` repos), each failing with a visible
+  `401 Client Error ... gated repo` — base-independent, so they were not
+  re-run on the old base.
+- **Not run:** the slow e2e `draft_model/test_lora.py -k drafter` (needs a GPU
+  and a full spec-decode inference run). It was the v0.26.0 lane's strongest
+  evidence and remains outstanding for this base — see the v0.26.0 notes for
+  the vast.ai procedure.
+- Note: the dev-box editable install still reports
+  `0.23.1rc1.dev917+gf7fc0ca99` — its compiled extension predates this base.
+  The stack is pure Python and the tests above import from the live tree, but
+  anything touching kernels needs a real rebuild first.
 
 ## Environment notes (dev box)
 
