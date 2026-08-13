@@ -1,7 +1,7 @@
 # freeqaz/vllm fork notes
 
 This fork of [vllm-project/vllm](https://github.com/vllm-project/vllm) carries a
-24-commit patch stack, primarily the **drafter-LoRA MVP** (per-request LoRA on
+25-commit patch stack, primarily the **drafter-LoRA MVP** (per-request LoRA on
 the speculative-decoding draft model). This file documents the branch layout,
 the patch stack, and the procedure for rebasing onto new upstream releases.
 
@@ -136,7 +136,7 @@ Verification checklist:
 ### v0.27.1 rebase results (2026-08-13)
 
 Base moved `v0.26.0` → `v0.27.1` (577 upstream commits). Lane `fork-v0.27.1`,
-24 commits, linear.
+25 commits, linear (24 rebased + one new fix for the fork/spawn hang below).
 
 **Supersession review — nothing upstream replaced any of the three themes:**
 
@@ -171,6 +171,10 @@ Base moved `v0.26.0` → `v0.27.1` (577 upstream commits). Lane `fork-v0.27.1`,
   cleanly instead of registering as empty. Dropped with a second
   `rebase --onto`; the resulting tree hash is unchanged, verified against tag
   `backup-fork-v0.27.1-predrop`.
+- Parity was verified **at the end of the rebase, before** the two deliberate
+  additions this lane then made (this FORK.md section, and the 8-line spawn fix
+  in the e2e test). Re-running the parity diff now shows exactly those two and
+  nothing else. At the rebase point the only difference was the path below.
 - The **only** `--stat` difference vs. the v0.26.0 stack is the e2e test path:
   upstream #50330 renamed `tests/v1/e2e/spec_decode/test_lora_with_spec_decode.py`
   → `draft_model/test_lora.py`. That file was always upstream's; our commit
@@ -191,10 +195,46 @@ Base moved `v0.26.0` → `v0.27.1` (577 upstream commits). Lane `fork-v0.27.1`,
   recorded for v0.26.0 (gated `meta-llama` repos), each failing with a visible
   `401 Client Error ... gated repo` — base-independent, so they were not
   re-run on the old base.
-- **Not run:** the slow e2e `draft_model/test_lora.py -k drafter` (needs a GPU
-  and a full spec-decode inference run). It was the v0.26.0 lane's strongest
-  evidence and remains outstanding for this base — see the v0.26.0 notes for
-  the vast.ai procedure.
+- **e2e `draft_model/test_lora.py -k drafter`: PASSES on this base.** Run on a
+  local RTX 3090, `1 passed in 45.70s`, drafter on/off match ratio **23/24**
+  against a threshold of 12 (repeat runs gave 21/24 and 17/24 — 71–96%, inside
+  the ~70–90% band the test's own docstring predicts). Validated with the same
+  overlay method as v0.26.0 but without docker: stock `vllm==0.27.1` wheel in a
+  throwaway venv, the fork's 11 `vllm/*.py` overlaid onto it. All 11 were
+  confirmed byte-identical to the `v0.27.1` tag *before* overlay, so the patch
+  stack is the only delta under test. Run from a copied `tests/` tree, since
+  `tests/__init__.py` otherwise puts the repo root on `sys.path` and the
+  in-repo `vllm/` shadows the installed wheel.
+
+#### The fork/spawn hang (cost most of the debugging; read before re-running)
+
+The test first hung indefinitely — no output past engine init, killed at 50 min.
+`VLLM_WORKER_MULTIPROC_METHOD` defaults to `fork`; the `drafter_lora_adapters`
+fixture builds a transformers+peft model in the pytest process, and the forked
+EngineCore then deadlocks in `CpuGpuBuffer.__init__` at
+`torch.zeros(..., pin_memory=True)`, never reaching "Starting to load model".
+Fixed in the lane by setting `spawn` inside the test's existing monkeypatch
+context (`get_mp_context()` re-reads the var per call, so this works).
+
+Attribution, because it looked at first like a regression: the hang reproduces
+on a **stock, unpatched v0.27.1 wheel** given the same fixture shape and no
+`drafter_lora`, while the identical engine config built from a plain script
+*under* the full patch stack succeeds in 86 s. So it is a harness/upstream
+interaction, not the feature.
+
+Two plausible-sounding causes that measurement killed — do not re-derive them:
+
+- *"`torch.accelerator.empty_cache()` initializes CUDA in the parent"* — false.
+  It leaves `torch.cuda.is_initialized()` False.
+- *"It's the standard fork-after-CUDA-init deadlock"* — also false. CUDA was
+  measured **not** initialized in the hanging run, and vLLM's
+  `_maybe_force_spawn()` already auto-switches to spawn in that case. The
+  trigger is something else the HF/peft load leaves in the parent.
+
+Tooling note: `py-spy` cannot attach on this box (`ptrace_scope=1`, no
+passwordless sudo). Use `PYTHONFAULTHANDLER=1` plus `kill -ABRT <pid>` to get
+Python tracebacks out of a stuck EngineCore.
+
 - Note: the dev-box editable install still reports
   `0.23.1rc1.dev917+gf7fc0ca99` — its compiled extension predates this base.
   The stack is pure Python and the tests above import from the live tree, but
