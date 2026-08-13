@@ -319,6 +319,17 @@ class SpeculativeConfig:
         )
         factors.append(uses_aux_hidden_states)
 
+        # A drafter LoRA wraps the draft model's linear layers, which changes
+        # the drafter's compiled graph arity (the punica tensors join its
+        # forward). Without this factor a drafter-LoRA run and a plain run
+        # share a torch.compile cache directory, and whichever starts second
+        # loads a graph built for the other -- "ValueError: not enough values
+        # to unpack (expected 20, got 7)" during _initialize_kv_caches. Only
+        # presence matters, not the adapter path: two different adapters of the
+        # same rank produce the same graph, and keying on the path would defeat
+        # the cache across restarts.
+        factors.append(self.drafter_lora is not None)
+
         if uses_aux_hidden_states and self.draft_model_config is not None:
             factors.append(self.draft_model_config.compute_hash())
 
