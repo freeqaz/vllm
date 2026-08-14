@@ -243,6 +243,38 @@ Python tracebacks out of a stuck EngineCore.
   The stack is pure Python and the tests above import from the live tree, but
   anything touching kernels needs a real rebuild first.
 
+#### The compile-cache bug the cudagraph case exposed
+
+Adding an `enforce_eager=False` case to the drafter e2e (the stack's
+warmup/cudagraph-parity commit had never run under real graph capture) failed
+immediately, and unwound into one root cause with two faces:
+
+**`drafter_lora` was missing from `SpeculativeConfig.compute_hash()`.** That
+method's docstring says to add any field that affects the computation graph, and
+a drafter LoRA does — the punica tensors join the drafter forward and change its
+arity. So a drafter-LoRA engine and a plain one shared a `torch.compile` cache
+directory and loaded each other's artifacts:
+
+- non-AOT piecewise → `ValueError: not enough values to unpack (expected 20, got 7)`
+- AOT → `KeyError: 'weight'`
+
+This is **not** test-only: the cache lives on disk, so a host running both
+variants poisons one from the other across restarts.
+
+The AOT face had been seen before and misdiagnosed as a torch bug ("AOT wrongly
+binds the LoRA-wrapped drafter"), and worked around with
+`os.environ.setdefault("VLLM_USE_AOT_COMPILE", "0")` in `VllmConfig`. That
+workaround was doubly bad: it never fixed the real bug, it mutated the process
+environment permanently so *any* later engine in the same process silently lost
+AOT compile, and it cost drafter-LoRA users AOT for nothing.
+
+Both are fixed: `drafter_lora` added to `compute_hash`, workaround deleted.
+Proof the diagnosis is right — revert *only* the `compute_hash` fix and rerun
+with `VLLM_USE_AOT_COMPILE=1`, and `KeyError: 'weight'` comes straight back.
+
+Lesson for the next rebase: **eager-only e2e coverage hid a startup-crashing
+bug for the entire life of this stack.** Keep the `[cudagraph]` case.
+
 ## Environment notes (dev box)
 
 - FlashInfer JIT needs the CUDA toolkit; on Arch it lives at `/opt/cuda`, so
