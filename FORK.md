@@ -10,8 +10,8 @@ the patch stack, and the procedure for rebasing onto new upstream releases.
 
 | Branch | Base | Role |
 | --- | --- | --- |
-| `fork-v0.27.1` | tag `v0.27.1` | **Current lane.** Stack rebased 2026-08-13; not yet landed. |
-| `main` | tag `v0.26.0` | Canonical (default branch) as of the v0.26.0 base. `fork-v0.26.0` was landed here 2026-08-06 and `lora-guard-verify` on 2026-08-13, both via `merge --no-ff`. |
+| `fork-v0.27.1` | tag `v0.27.1` | Landed lane (2026-08-16), kept for the branch boundary. |
+| `main` | tag `v0.27.1` | Canonical (default branch) as of the v0.27.1 base. `fork-v0.27.1` was landed here 2026-08-16 (gated on the RTX 5090 hardware smoke banked at decomp-bench `archive/runs/2026-08-16-vllm-0271-unmerged-lora-smoke/`); before that `fork-v0.26.0` on 2026-08-06 and `lora-guard-verify` on 2026-08-13 — all via `merge --no-ff`. |
 | `fork-v0.26.0` | tag `v0.26.0` | Landed lane, kept for the branch boundary. |
 | `fork-consolidated` | `bc44f9feb` (`v0.23.1rc0-967-gbc44f9feb`) | Frozen. Full patch stack on the original development base, kept as the known-good pre-rebase reference. |
 
